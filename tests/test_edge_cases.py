@@ -420,6 +420,19 @@ class TestStreamingWatermarkEdgeCases(unittest.TestCase):
             dropped_only = win_df[(win_df["total_events"] == 0) & (win_df["late_events_dropped"] > 0)]
             self.assertFalse(dropped_only.empty)
 
+            # Verify quarantine classification & graceful stream shutdown helper
+            q_reasons = set(proc.last_quarantine_df["rejection_reason"])
+            self.assertEqual(
+                q_reasons,
+                {"duplicate_event_id", "future_clock_skew_event", "watermark_evicted_late_event"},
+            )
+            fake_q = mock.MagicMock()
+            fake_q.isActive = True
+            proc._active_queries = [fake_q]
+            proc.stop_active_streams()
+            fake_q.stop.assert_called_once()
+            self.assertEqual(proc._active_queries, [])
+
     def test_epoch_old_late_event_does_not_oom_or_hang(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = _make_temp_db(Path(td))
