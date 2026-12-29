@@ -82,6 +82,18 @@ class ClickstreamStreamProcessor:
         self.last_quarantine_df: pd.DataFrame = pd.DataFrame(
             columns=["source_layer", "rejection_reason", "record_key", "raw_payload"]
         )
+        self._active_queries: List[Any] = []
+
+    def stop_active_streams(self) -> None:
+        """Gracefully stop all active Spark Structured Streaming queries and release DB connections."""
+        for q in list(self._active_queries):
+            try:
+                if q is not None and q.isActive:
+                    q.stop()
+            except Exception as exc:
+                logger.warning("Error stopping streaming query: %s", exc)
+        self._active_queries.clear()
+        self.db_client.close()
 
     def start_spark_structured_streaming(self, spark: Any | None = None) -> None:
         """
@@ -128,6 +140,7 @@ class ClickstreamStreamProcessor:
             .load()
         )
 
+        cleaned_ts_col = F.regexp_replace(F.trim(F.col("data.timestamp")), r"(\s+UTC|Z)$", "")
         decoded_stream = (
             raw_kafka_stream.selectExpr(
                 "CAST(key AS STRING) AS kafka_key",
@@ -137,36 +150,48 @@ class ClickstreamStreamProcessor:
             .withColumn("data", F.from_json(F.col("json_payload"), event_schema))
             .withColumn(
                 "event_timestamp",
-                F.to_timestamp(
-                    F.regexp_replace(F.trim(F.col("data.timestamp")), r"\s+UTC$", ""),
-                    "yyyy-MM-dd HH:mm:ss",
+                F.coalesce(
+                    F.to_timestamp(cleaned_ts_col, "yyyy-MM-dd HH:mm:ss"),
+                    F.to_timestamp(cleaned_ts_col),
                 ),
             )
         )
 
+        future_cutoff_col = F.current_timestamp() + F.expr(
+            f"INTERVAL {int(self.streaming_config.max_future_skew_minutes)} MINUTES"
+        )
+        missing_key_cond = (
+            F.col("data.event_id").isNull()
+            | (F.trim(F.col("data.event_id")) == "")
+            | F.col("data.user_id").isNull()
+            | (F.trim(F.col("data.user_id")) == "")
+            | F.col("data.session_id").isNull()
+            | (F.trim(F.col("data.session_id")) == "")
+        )
+
         valid_cond = (
             F.col("data").isNotNull()
-            & F.col("data.event_id").isNotNull()
-            & (F.trim(F.col("data.event_id")) != "")
-            & F.col("data.user_id").isNotNull()
-            & (F.trim(F.col("data.user_id")) != "")
-            & F.col("data.session_id").isNotNull()
-            & (F.trim(F.col("data.session_id")) != "")
+            & (~missing_key_cond)
             & F.col("data.event_type").isNotNull()
             & F.col("data.event_type").isin(list(VALID_EVENT_TYPES))
             & F.col("data.price").isNotNull()
             & (~F.isnan(F.col("data.price")))
             & (F.col("data.price") >= 0.0)
             & F.col("event_timestamp").isNotNull()
-            & (
-                F.col("event_timestamp")
-                <= F.current_timestamp()
-                + F.expr(f"INTERVAL {int(self.streaming_config.max_future_skew_minutes)} MINUTES")
-            )
+            & (F.col("event_timestamp") <= future_cutoff_col)
         )
 
         # Dead-Letter / Quarantine stream for malformed JSON, poison pills, or extreme clock skew.
         # Wrap valid_cond in F.coalesce(..., False) to avoid SQL 3-valued NULL silently dropping rows.
+        resolved_record_key = F.coalesce(
+            F.when(
+                F.col("data").isNotNull()
+                & F.col("data.event_id").isNotNull()
+                & (F.trim(F.col("data.event_id")) != ""),
+                F.trim(F.col("data.event_id")),
+            ),
+            F.col("kafka_key"),
+        )
         invalid_stream = decoded_stream.filter(~F.coalesce(valid_cond, F.lit(False))).select(
             F.lit("speed_streaming").alias("source_layer"),
             F.when(F.col("data").isNull() | F.col("event_timestamp").isNull(), F.lit("malformed_json_or_timestamp"))
@@ -178,17 +203,40 @@ class ClickstreamStreamProcessor:
                 F.col("data.price").isNull() | F.isnan(F.col("data.price")) | (F.col("data.price") < 0.0),
                 F.lit("invalid_price"),
             )
-            .otherwise(F.lit("missing_key_or_future_skew"))
+            .when(missing_key_cond, F.lit("missing_required_key"))
+            .when(F.col("event_timestamp") > future_cutoff_col, F.lit("future_clock_skew_event"))
+            .otherwise(F.lit("poison_pill_invalid_event"))
             .alias("rejection_reason"),
-            F.substring(F.col("kafka_key"), 1, 128).alias("record_key"),
+            F.substring(resolved_record_key, 1, 128).alias("record_key"),
             F.substring(F.col("json_payload"), 1, 1000).alias("raw_payload"),
         )
 
         # Do NOT chain stateful dropDuplicates before groupBy(window) in Update mode
         # (Spark 3.5 UnsupportedOperationChecker rejects chained stateful ops in Update mode).
+        inferred_delay_sec = F.coalesce(
+            F.col("data.delay_seconds").cast("long"),
+            F.greatest(
+                F.lit(0),
+                F.unix_timestamp(F.col("kafka_ingest_ts")) - F.unix_timestamp(F.col("event_timestamp")),
+            ),
+        )
+        inferred_is_late = F.coalesce(F.col("data.is_late"), inferred_delay_sec >= F.lit(60))
+
         valid_stream = (
             decoded_stream.filter(valid_cond)
-            .select("data.*", "event_timestamp")
+            .select(
+                "data.event_id",
+                "data.user_id",
+                "data.product_id",
+                "data.event_type",
+                "data.session_id",
+                "data.timestamp",
+                "data.category",
+                "data.price",
+                inferred_is_late.alias("is_late"),
+                inferred_delay_sec.cast("int").alias("delay_seconds"),
+                "event_timestamp",
+            )
             .withColumn("year", F.year("event_timestamp"))
             .withColumn("month", F.month("event_timestamp"))
             .withWatermark("event_timestamp", self.streaming_config.watermark_delay)
@@ -342,15 +390,16 @@ class ClickstreamStreamProcessor:
         )
 
         queries = [serving_query, category_query, hdfs_query, quarantine_query]
-        # Monitor ALL active queries so a failure in HDFS or DLQ sink is never silently masked
-        spark.streams.awaitAnyTermination()
-        for q in queries:
-            exc = q.exception()
-            if exc is not None:
-                for other in queries:
-                    if other.isActive:
-                        other.stop()
-                raise RuntimeError(f"Streaming query '{q.name or q.id}' failed: {exc}") from exc
+        self._active_queries = list(queries)
+        try:
+            # Monitor ALL active queries so a failure in HDFS or DLQ sink is never silently masked
+            spark.streams.awaitAnyTermination()
+            for q in queries:
+                exc = q.exception()
+                if exc is not None:
+                    raise RuntimeError(f"Streaming query '{q.name or q.id}' failed: {exc}") from exc
+        finally:
+            self.stop_active_streams()
 
     def process_clickstream_events_windowed(
         self,
@@ -436,7 +485,7 @@ class ClickstreamStreamProcessor:
             }
             return pd.DataFrame(columns=win_cols), pd.DataFrame(columns=cat_cols)
 
-        ts_clean = df["timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True).str.strip()
+        ts_clean = df["timestamp"].astype(str).str.replace(r"(\s+UTC|Z)$", "", regex=True).str.strip()
         ts_clean = ts_clean.where(df["timestamp"].notna(), None)
         df["event_ts"] = pd.to_datetime(ts_clean, errors="coerce")
         price_num = pd.to_numeric(df["price"], errors="coerce").replace([np.inf, -np.inf], np.nan)

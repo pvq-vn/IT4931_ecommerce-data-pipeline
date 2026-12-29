@@ -96,7 +96,7 @@ Toàn bộ số liệu được trích xuất trực tiếp từ cơ sở dữ l
 | :--- | :--- | :--- |
 | **Báo cáo Cuối kỳ (PDF)** | [`docs/deliverables/Bao_Cao_Cuoi_Ky_IT4931_Nhom3.pdf`](docs/deliverables/Bao_Cao_Cuoi_Ky_IT4931_Nhom3.pdf) | 25 trang A4, chuẩn trình bày SoICT — ĐHBK Hà Nội |
 | **Báo cáo Cuối kỳ (Word)** | [`docs/deliverables/Bao_Cao_Cuoi_Ky_IT4931_Nhom3.docx`](docs/deliverables/Bao_Cao_Cuoi_Ky_IT4931_Nhom3.docx) | Bản chỉnh sửa được |
-| **Slide Bảo vệ (PDF)** | [`docs/deliverables/Slide_Bao_Ve_Cuoi_Ky_IT4931_Nhom3.pdf`](docs/deliverables/Slide_Bao_Ve_Cuoi_Ky_IT4931_Nhom3.pdf) | 14 slide 16:9 |
+| **Slide Bảo vệ (PDF)** | [`docs/deliverables/Slide_Bao_Ve_Cuoi_Ky_IT4931_Nhom3.pdf`](docs/deliverables/Slide_Bao_Ve_Cuoi_Ky_IT4931_Nhom3.pdf) | 21 slide 16:9 (HUST Beamer Theme) |
 | **Slide Bảo vệ (PPTX)** | [`docs/deliverables/Slide_Bao_Ve_Cuoi_Ky_IT4931_Nhom3.pptx`](docs/deliverables/Slide_Bao_Ve_Cuoi_Ky_IT4931_Nhom3.pptx) | Bản PowerPoint chỉnh sửa được |
 | **Notebook Phân tích** | [`notebooks/IT4931_Ecommerce_Analysis_and_Benchmark.ipynb`](notebooks/IT4931_Ecommerce_Analysis_and_Benchmark.ipynb) | 5/5 cell code đã chạy và lưu sẵn kết quả từ DB |
 | **Tài liệu Markdown** | [`BAO_CAO_CHI_TIET_DU_AN_IT4931.md`](docs/BAO_CAO_CHI_TIET_DU_AN_IT4931.md) · [`EXPERIMENTAL_REPORT.md`](docs/EXPERIMENTAL_REPORT.md) · [`ARCHITECTURE_AND_THEORY.md`](docs/ARCHITECTURE_AND_THEORY.md) | Chi tiết kỹ thuật, lý thuyết IT4931 và phân tích thực nghiệm |
